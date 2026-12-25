@@ -1,0 +1,4 @@
+Data.rsdk
+*.rsdk
+*.log
+build*/

@@ -1,0 +1,77 @@
+diff --git a/SonicMania/Objects/Global/HUD.c b/SonicMania/Objects/Global/HUD.c
+index 5ba11f9c..2ab1947e 100644
+--- a/SonicMania/Objects/Global/HUD.c
++++ b/SonicMania/Objects/Global/HUD.c
+@@ -78,6 +78,7 @@ void HUD_LateUpdate(void)
+ 
+ void HUD_StaticUpdate(void) {}
+ 
++extern int Mania480_IsExtraSubframe(void);
+ void HUD_Draw(void)
+ {
+     RSDK_THIS(HUD);
+@@ -117,9 +118,11 @@ void HUD_Draw(void)
+ #if MANIA_USE_PLUS
+     else {
+         if (HUD->swapCooldown > 0) {
+-            RSDK.ProcessAnimation(&self->playerIDAnimator);
++            if (!Mania480_IsExtraSubframe()) {
++                RSDK.ProcessAnimation(&self->playerIDAnimator);
++                --HUD->swapCooldown;
++            }
+             RSDK.DrawSprite(&self->playerIDAnimator, &player->position, false);
+-            --HUD->swapCooldown;
+         }
+     }
+ #endif
+@@ -300,9 +303,11 @@ void HUD_Draw(void)
+ 
+ #if MANIA_USE_PLUS
+     if (globals->gameMode == MODE_ENCORE) {
+-        for (int32 p = 0; p < PLAYER_COUNT; ++p) {
+-            if (HUD->stockFlashTimers[p] > 0)
+-                HUD->stockFlashTimers[p]--;
++        if (!Mania480_IsExtraSubframe()) {
++            for (int32 p = 0; p < PLAYER_COUNT; ++p) {
++                if (HUD->stockFlashTimers[p] > 0)
++                    HUD->stockFlashTimers[p]--;
++            }
+         }
+ 
+         drawPos.x += TO_FIXED(20);
+diff --git a/SonicMania/Objects/Menu/MenuSetup.c b/SonicMania/Objects/Menu/MenuSetup.c
+index a15c82c0..977ebeaf 100644
+--- a/SonicMania/Objects/Menu/MenuSetup.c
++++ b/SonicMania/Objects/Menu/MenuSetup.c
+@@ -1,3 +1,4 @@
++extern int Mania480_IsExtraSubframe(void);
+ // ---------------------------------------------------------------------
+ // RSDK Project: Sonic Mania
+ // Object Description: MenuSetup Object
+diff --git a/SonicMania/Objects/SSZ/Kabasira.c b/SonicMania/Objects/SSZ/Kabasira.c
+index b1c7f542..96dce5f1 100644
+--- a/SonicMania/Objects/SSZ/Kabasira.c
++++ b/SonicMania/Objects/SSZ/Kabasira.c
+@@ -20,6 +20,7 @@ void Kabasira_LateUpdate(void) {}
+ 
+ void Kabasira_StaticUpdate(void) {}
+ 
++extern int Mania480_IsExtraSubframe(void);
+ void Kabasira_Draw(void)
+ {
+     RSDK_THIS(Kabasira);
+@@ -30,7 +31,7 @@ void Kabasira_Draw(void)
+         RSDK.DrawSprite(&self->wingsAnimator, NULL, false);
+ 
+         // Probably shouldn't be in Draw?
+-        RSDK.ProcessAnimation(&self->wingsAnimator);
++        if (!Mania480_IsExtraSubframe()) RSDK.ProcessAnimation(&self->wingsAnimator);
+     }
+     else {
+         int32 speed = (2 * (self->direction == FLIP_NONE) - 1);
+diff --git a/dependencies/RSDKv5 b/dependencies/RSDKv5
+--- a/dependencies/RSDKv5
++++ b/dependencies/RSDKv5
+@@ -1 +1 @@
+-Subproject commit bd5939658fa9987bd2d4384799cacd57aa432eec
++Subproject commit bd5939658fa9987bd2d4384799cacd57aa432eec-dirty

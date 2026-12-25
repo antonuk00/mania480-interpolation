@@ -1,0 +1,460 @@
+diff --git a/RSDKv5/RSDK/Core/RetroEngine.cpp b/RSDKv5/RSDK/Core/RetroEngine.cpp
+index 688b10b..426ad9c 100644
+--- a/RSDKv5/RSDK/Core/RetroEngine.cpp
++++ b/RSDKv5/RSDK/Core/RetroEngine.cpp
+@@ -1,4 +1,5 @@
+ #include "RSDK/Core/RetroEngine.hpp"
++#include "RSDK/Core/Mania480.hpp"
+ 
+ using namespace RSDK;
+ 
+@@ -116,7 +117,11 @@ int32 RSDK::RunRetroEngine(int32 argc, char *argv[])
+         if (RenderDevice::CheckFPSCap()) {
+             RenderDevice::UpdateFPSCap();
+ 
+-            AudioDevice::FrameInit();
++            float m480Alpha = 1.0f;
++            int32 m480Ticks = Mania480_AdvanceClock(&m480Alpha);
++
++            if (m480Ticks > 0)
++                AudioDevice::FrameInit();
+ 
+ #if RETRO_REV02
+             SKU::userCore->FrameInit();
+@@ -169,6 +174,7 @@ int32 RSDK::RunRetroEngine(int32 argc, char *argv[])
+             }
+             else {
+                 if (!engine.hardPause) {
++                    for (int32 m480Step = 0; m480Step < m480Ticks; ++m480Step) {
+                     // common stuff
+                     foreachStackPtr = foreachStackList;
+ #if !RETRO_USE_ORIGINAL_CODE
+@@ -271,6 +277,7 @@ int32 RSDK::RunRetroEngine(int32 argc, char *argv[])
+ #else
+                     ProcessEngine();
+ #endif
++                    }
+                 }
+ 
+ #if RETRO_PLATFORM == RETRO_ANDROID
+@@ -299,22 +306,23 @@ int32 RSDK::RunRetroEngine(int32 argc, char *argv[])
+                     }
+                 }
+ #endif
+-                if (engine.inFocus == 1) {
+-                    // Uncomment this code to add the build number to dev menu
+-                    // overrides the game subtitle, used in switch dev menu
+-                    if (currentScreen && sceneInfo.state == ENGINESTATE_DEVMENU) {
+-                        // Switch 1.00 build # is 17051, 1.04 is 18403
+-                        // char buffer[0x40];
+-                        // sprintf(buffer, "Build #%d", 18403);
+-                        // DrawRectangle(currentScreen->center.x - 128, currentScreen->center.y - 48, 256, 8, 0x008000, 0xFF, INK_NONE, true);
+-                        // DrawDevString(buffer, currentScreen->center.x, currentScreen->center.y - 48, 1, 0xF0F0F0);
+-                    }
+-
++                bool m480RegularV5 = (!engine.hardPause && sceneInfo.state == ENGINESTATE_REGULAR);
++#if RETRO_REV0U
++                if (engine.version != 5)
++                    m480RegularV5 = false;
++#endif
++                if (m480RegularV5) {
++                    Mania480_RenderRegularSubframe(m480Alpha, m480Ticks > 0);
++                    if (engine.inFocus == 1)
++                        RenderDevice::CopyFrameBuffer();
++                }
++                else if (m480Ticks > 0 && engine.inFocus == 1) {
++                    Mania480_DrawOverlayIfEnabled();
+                     RenderDevice::CopyFrameBuffer();
+                 }
+             }
+ 
+-            if ((engine.focusState & 1) || engine.inFocus == 1)
++            if (m480Ticks > 0 && ((engine.focusState & 1) || engine.inFocus == 1))
+                 RenderDevice::ProcessDimming();
+ 
+             RenderDevice::FlipScreen();
+@@ -401,7 +409,10 @@ void RSDK::ProcessEngine()
+ #if RETRO_VER_EGS || RETRO_USE_DUMMY_ACHIEVEMENTS
+             SKU::ProcessAchievements();
+ #endif
+-            ProcessObjectDrawLists();
++            if (sceneInfo.state == ENGINESTATE_REGULAR)
++                Mania480_OnRegularLogicTickComplete();
++            else
++                ProcessObjectDrawLists();
+ 
+             break;
+ 
+diff --git a/RSDKv5/RSDK/Graphics/Drawing.cpp b/RSDKv5/RSDK/Graphics/Drawing.cpp
+index 4a1d932..56ba02b 100644
+--- a/RSDKv5/RSDK/Graphics/Drawing.cpp
++++ b/RSDKv5/RSDK/Graphics/Drawing.cpp
+@@ -1,4 +1,5 @@
+ #include "RSDK/Core/RetroEngine.hpp"
++#include "RSDK/Core/Mania480.hpp"
+ 
+ using namespace RSDK;
+ 
+diff --git a/RSDKv5/RSDK/Graphics/SDL2/SDL2RenderDevice.cpp b/RSDKv5/RSDK/Graphics/SDL2/SDL2RenderDevice.cpp
+index 82a9b0f..6939c75 100644
+--- a/RSDKv5/RSDK/Graphics/SDL2/SDL2RenderDevice.cpp
++++ b/RSDKv5/RSDK/Graphics/SDL2/SDL2RenderDevice.cpp
+@@ -46,7 +46,7 @@ bool RenderDevice::Init()
+ #endif
+ 
+     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "nearest");
+-    SDL_SetHint(SDL_HINT_RENDER_VSYNC, videoSettings.vsync ? "1" : "0");
++    SDL_SetHint(SDL_HINT_RENDER_VSYNC, Mania480_GetVsyncHint());
+ 
+     window = SDL_CreateWindow(gameTitle, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, videoSettings.windowWidth, videoSettings.windowHeight,
+                               SDL_WINDOW_ALLOW_HIGHDPI | flags);
+@@ -126,12 +126,26 @@ void RenderDevice::FlipScreen()
+                                   sizeof(RenderVertex), 6, NULL, 0, 0);
+             break;
+ 
+-        case 1:
++        case 1: {
+             startVert = 0;
+-            SDL_RenderGeometryRaw(renderer, screenTexture[0], &vertexBuffer[startVert].pos.x, sizeof(RenderVertex),
+-                                  (SDL_Color *)&vertexBuffer[startVert].color, sizeof(RenderVertex), &vertexBuffer[startVert].tex.x,
++            RenderVertex subVerts[6];
++            memcpy(subVerts, &vertexBuffer[startVert], sizeof(subVerts));
++            float subDx = 0.0f, subDy = 0.0f;
++            if (Mania480_GetSubpixelCameraOffset(0, &subDx, &subDy)) {
++                float cx = videoSettings.pixWidth * 0.5f;
++                float cy = SCREEN_YSIZE * 0.5f;
++                float sx = (videoSettings.pixWidth + 1.0f) / (float)videoSettings.pixWidth;
++                float sy = (SCREEN_YSIZE + 1.0f) / (float)SCREEN_YSIZE;
++                for (int32 v = 0; v < 6; ++v) {
++                    subVerts[v].pos.x = cx + (subVerts[v].pos.x - cx) * sx + subDx;
++                    subVerts[v].pos.y = cy + (subVerts[v].pos.y - cy) * sy + subDy;
++                }
++            }
++            SDL_RenderGeometryRaw(renderer, screenTexture[0], &subVerts[0].pos.x, sizeof(RenderVertex),
++                                  (SDL_Color *)&subVerts[0].color, sizeof(RenderVertex), &subVerts[0].tex.x,
+                                   sizeof(RenderVertex), 6, NULL, 0, 0);
+             break;
++        }
+ 
+         case 2:
+ #if RETRO_REV02
+@@ -300,6 +314,7 @@ void RenderDevice::FlipScreen()
+     }
+     // no change here
+     SDL_RenderPresent(renderer);
++    Mania480_RecordPresent();
+ }
+ 
+ void RenderDevice::Release(bool32 isRefresh)
+@@ -389,21 +404,9 @@ void RenderDevice::RefreshWindow()
+     videoSettings.windowState = WINDOWSTATE_ACTIVE;
+ }
+ 
+-void RenderDevice::InitFPSCap()
+-{
+-    targetFreq = SDL_GetPerformanceFrequency() / videoSettings.refreshRate;
+-    curTicks   = 0;
+-    prevTicks  = 0;
+-}
+-bool RenderDevice::CheckFPSCap()
+-{
+-    curTicks = SDL_GetPerformanceCounter();
+-    if (curTicks >= prevTicks + targetFreq)
+-        return true;
+-
+-    return false;
+-}
+-void RenderDevice::UpdateFPSCap() { prevTicks = curTicks; }
++void RenderDevice::InitFPSCap() { Mania480_InitPacer(); }
++bool RenderDevice::CheckFPSCap() { return Mania480_CheckRenderCap(); }
++void RenderDevice::UpdateFPSCap() { Mania480_UpdateRenderCap(); }
+ 
+ void RenderDevice::InitVertexBuffer()
+ {
+@@ -599,6 +602,9 @@ bool RenderDevice::SetupRendering()
+         PrintLog(PRINT_NORMAL, "ERROR: failed to create renderer!");
+         return false;
+     }
++#if (SDL_COMPILEDVERSION >= SDL_VERSIONNUM(2, 0, 18))
++    SDL_RenderSetVSync(renderer, Mania480_GetVsyncHint()[0] == '1' ? 1 : 0);
++#endif
+ 
+     GetDisplays();
+ 
+@@ -815,6 +821,8 @@ void RenderDevice::ProcessEvent(SDL_Event event)
+ #if !RETRO_REV02
+             ++RSDK::SKU::buttonDownCount;
+ #endif
++            if (!event.key.repeat && Mania480_HandleHotkey(event.key.keysym.scancode))
++                break;
+             switch (event.key.keysym.scancode) {
+                 case SDL_SCANCODE_RETURN:
+                     if (event.key.keysym.mod & KMOD_LALT) {
+diff --git a/RSDKv5/RSDK/Scene/Object.cpp b/RSDKv5/RSDK/Scene/Object.cpp
+index 95a89de..1ed7add 100644
+--- a/RSDKv5/RSDK/Scene/Object.cpp
++++ b/RSDKv5/RSDK/Scene/Object.cpp
+@@ -1,4 +1,5 @@
+ #include "RSDK/Core/RetroEngine.hpp"
++#include "RSDK/Core/Mania480.hpp"
+ 
+ using namespace RSDK;
+ 
+@@ -341,6 +342,8 @@ void RSDK::InitObjects()
+ 
+     if (!cameraCount)
+         AddCamera(&screens[0].position, TO_FIXED(screens[0].center.x), TO_FIXED(screens[0].center.y), false);
++
++    Mania480_NotifySceneReset();
+ }
+ void RSDK::ProcessObjects()
+ {
+@@ -1035,6 +1038,7 @@ int32 RSDK::GetEntityCount(uint16 classID, bool32 isActive)
+ void RSDK::ResetEntity(Entity *entity, uint16 classID, void *data)
+ {
+     if (entity) {
++        Mania480_NotifyEntityReset(entity);
+         ObjectClass *info = &objectClassList[stageObjectIDs[classID]];
+         memset(entity, 0, info->entityClassSize);
+ 
+@@ -1066,6 +1070,7 @@ void RSDK::ResetEntitySlot(uint16 slot, uint16 classID, void *data)
+     slot                = slot < ENTITY_COUNT ? slot : (ENTITY_COUNT - 1);
+ 
+     Entity *entity = &objectEntityList[slot];
++    Mania480_NotifyEntityReset(entity);
+     memset(&objectEntityList[slot], 0, object->entityClassSize);
+ 
+     if (object->create) {
+@@ -1146,6 +1151,7 @@ Entity *RSDK::CreateEntity(uint16 classID, void *data, int32 x, int32 y)
+         entity->visible = true;
+     }
+ 
++    Mania480_NotifyEntityReset(entity);
+     return entity;
+ }
+ 
+diff --git a/RSDKv5/RSDK/Scene/Scene.cpp b/RSDKv5/RSDK/Scene/Scene.cpp
+index e5339a1..a7c37a8 100644
+--- a/RSDKv5/RSDK/Scene/Scene.cpp
++++ b/RSDKv5/RSDK/Scene/Scene.cpp
+@@ -1,4 +1,5 @@
+ #include "RSDK/Core/RetroEngine.hpp"
++#include "RSDK/Core/Mania480.hpp"
+ 
+ using namespace RSDK;
+ 
+@@ -1040,13 +1041,16 @@ void RSDK::ProcessParallax(TileLayer *layer)
+     int32 pixelHeight      = TILE_SIZE * layer->ysize;
+     ScanlineInfo *scanline = scanlines;
+     ScrollInfo *scrollInfo = layer->scrollInfo;
++    int64_t m480CamX       = (int64_t)currentScreen->position.x << 16;
++    int64_t m480CamY       = (int64_t)currentScreen->position.y << 16;
++    Mania480_GetSubframeCamFixed(sceneInfo.currentScreenID, &m480CamX, &m480CamY);
+ 
+     switch (layer->type) {
+         default: break;
+ 
+         case LAYER_HSCROLL: {
+             for (int32 i = 0; i < layer->scrollInfoCount; ++i) {
+-                scrollInfo->tilePos = scrollInfo->scrollPos + (currentScreen->position.x * scrollInfo->parallaxFactor << 8);
++                scrollInfo->tilePos = scrollInfo->scrollPos + ((int32)((m480CamX * scrollInfo->parallaxFactor) >> 8));
+ 
+                 int16 tilePos = FROM_FIXED(scrollInfo->tilePos) % pixelWidth;
+                 if (tilePos < 0)
+@@ -1057,7 +1061,7 @@ void RSDK::ProcessParallax(TileLayer *layer)
+             }
+ 
+             int16 scrollPos =
+-                FROM_FIXED((int32)((layer->scrollPos + (layer->parallaxFactor * currentScreen->position.y << 8)) & 0xFFFF0000)) % pixelHeight;
++                FROM_FIXED((int32)((layer->scrollPos + ((int32)((m480CamY * layer->parallaxFactor) >> 8))) & 0xFFFF0000)) % pixelHeight;
+             if (scrollPos < 0)
+                 scrollPos += pixelHeight;
+ 
+@@ -1107,14 +1111,14 @@ void RSDK::ProcessParallax(TileLayer *layer)
+ 
+         case LAYER_VSCROLL: {
+             for (int32 i = 0; i < layer->scrollInfoCount; ++i) {
+-                scrollInfo->tilePos = scrollInfo->scrollPos + (currentScreen->position.y * scrollInfo->parallaxFactor << 8);
++                scrollInfo->tilePos = scrollInfo->scrollPos + ((int32)((m480CamY * scrollInfo->parallaxFactor) >> 8));
+                 scrollInfo->tilePos = TO_FIXED(FROM_FIXED(scrollInfo->tilePos) % pixelHeight);
+ 
+                 ++scrollInfo;
+             }
+ 
+             int16 scrollPos =
+-                FROM_FIXED((int32)((layer->scrollPos + (layer->parallaxFactor * currentScreen->position.x << 8)) & 0xFFFF0000)) % pixelWidth;
++                FROM_FIXED((int32)((layer->scrollPos + ((int32)((m480CamX * layer->parallaxFactor) >> 8))) & 0xFFFF0000)) % pixelWidth;
+             if (scrollPos < 0)
+                 scrollPos += pixelWidth;
+ 
+@@ -1140,12 +1144,12 @@ void RSDK::ProcessParallax(TileLayer *layer)
+ 
+         case LAYER_ROTOZOOM: {
+             int16 scrollPosX =
+-                FROM_FIXED((int32)((layer->scrollPos + (layer->parallaxFactor * currentScreen->position.x << 8)) & 0xFFFF0000)) % pixelWidth;
++                FROM_FIXED((int32)((layer->scrollPos + ((int32)((m480CamX * layer->parallaxFactor) >> 8))) & 0xFFFF0000)) % pixelWidth;
+             if (scrollPosX < 0)
+                 scrollPosX += pixelWidth;
+ 
+             int16 scrollPosY =
+-                FROM_FIXED((int32)((layer->scrollPos + (layer->parallaxFactor * currentScreen->position.y << 8)) & 0xFFFF0000)) % pixelHeight;
++                FROM_FIXED((int32)((layer->scrollPos + ((int32)((m480CamY * layer->parallaxFactor) >> 8))) & 0xFFFF0000)) % pixelHeight;
+             if (scrollPosY < 0)
+                 scrollPosY += pixelHeight;
+ 
+@@ -1162,7 +1166,7 @@ void RSDK::ProcessParallax(TileLayer *layer)
+ 
+         case LAYER_BASIC: {
+             for (int32 i = 0; i < layer->scrollInfoCount; ++i) {
+-                scrollInfo->tilePos = scrollInfo->scrollPos + (currentScreen->position.x * scrollInfo->parallaxFactor << 8);
++                scrollInfo->tilePos = scrollInfo->scrollPos + ((int32)((m480CamX * scrollInfo->parallaxFactor) >> 8));
+ 
+                 int16 tilePos = FROM_FIXED(scrollInfo->tilePos) % pixelWidth;
+                 if (tilePos < 0)
+@@ -1173,7 +1177,7 @@ void RSDK::ProcessParallax(TileLayer *layer)
+             }
+ 
+             int16 scrollPos =
+-                FROM_FIXED((int32)((layer->scrollPos + (layer->parallaxFactor * currentScreen->position.y << 8)) & 0xFFFF0000)) % pixelHeight;
++                FROM_FIXED((int32)((layer->scrollPos + ((int32)((m480CamY * layer->parallaxFactor) >> 8))) & 0xFFFF0000)) % pixelHeight;
+             if (scrollPos < 0)
+                 scrollPos += pixelHeight;
+ 
+diff --git a/platforms/Windows.cmake b/platforms/Windows.cmake
+index 3017860..c596bfd 100644
+--- a/platforms/Windows.cmake
++++ b/platforms/Windows.cmake
+@@ -20,106 +20,44 @@ else()
+     target_link_libraries(RetroEngine libogg)
+ endif()
+ 
+-# i don't like this but it's what's on vcpkg so
+-find_package(unofficial-theora CONFIG)
+-
+-if(NOT unofficial-theora_FOUND)
+-    message(NOTICE "could not find libtheora from unofficial-theora, attempting to find through Theora")
+-    find_package(Theora CONFIG)
+-
+-    if(NOT Theora_FOUND)
+-        message("could not find libtheora, attempting to build manually")
+-        set(COMPILE_THEORA TRUE)
++find_path(THEORA_INCLUDE_DIR NAMES theora/theoradec.h theora/theora.h)
++find_library(THEORADEC_LIBRARY NAMES theoradec)
++find_library(THEORA_LIBRARY NAMES theora)
++
++if(THEORADEC_LIBRARY AND THEORA_INCLUDE_DIR)
++    message(STATUS "found libtheora in UCRT64: ${THEORADEC_LIBRARY}")
++    add_library(libtheora INTERFACE)
++    target_include_directories(libtheora INTERFACE ${THEORA_INCLUDE_DIR})
++    if(THEORA_LIBRARY)
++        target_link_libraries(libtheora INTERFACE ${THEORADEC_LIBRARY} ${THEORA_LIBRARY})
+     else()
+-        message("found libtheora")
+-        add_library(libtheora ALIAS Theora::theora) # my best guess
+-        target_link_libraries(RetroEngine libtheora)
++        target_link_libraries(libtheora INTERFACE ${THEORADEC_LIBRARY})
+     endif()
+-else()
+-    message("found libtheora")
+-    add_library(libtheora ALIAS unofficial::theora::theora)
+     target_link_libraries(RetroEngine libtheora)
++else()
++    message(FATAL_ERROR "Could not find libtheora / libtheoradec in UCRT64")
+ endif()
+ 
+-if(RETRO_SUBSYSTEM STREQUAL "DX9")
++if(RETRO_SUBSYSTEM STREQUAL "SDL2")
++    find_package(SDL2 CONFIG REQUIRED)
+     target_link_libraries(RetroEngine
+-        d3d9
+-        d3dcompiler
+-        XInput
+-    )
+-elseif(RETRO_SUBSYSTEM STREQUAL "DX11")
+-    target_link_libraries(RetroEngine
+-        d3d11
+-        d3dcompiler
+-        DXGI
+-        XInput
+-    )
+-elseif(RETRO_SUBSYSTEM STREQUAL "OGL")
+-    find_package(glfw3 CONFIG)
+-
+-    if(NOT glfw3_FOUND)
+-        message("could not find glfw, attempting to build from source")
+-        add_subdirectory(dependencies/ogl/glfw)
+-    else()
+-        message("found GLFW")
+-    endif()
+-
+-    find_package(GLEW CONFIG)
+-
+-    if(NOT GLEW_FOUND)
+-        message(NOTICE "could not find glew, attempting to build from source")
+-
+-    else()
+-        message("found GLEW")
+-        add_library(glew ALIAS GLEW::GLEW)
+-    endif()
+-
+-    target_link_libraries(RetroEngine
+-        glew
+-        glfw
+-    )
+-elseif(RETRO_SUBSYSTEM STREQUAL "VK")
+-    find_package(glfw3 CONFIG)
+-
+-    if(NOT glfw3_FOUND)
+-        message("could not find glfw, attempting to build from source")
+-        add_subdirectory(dependencies/ogl/glfw)
+-    else()
+-        message("found GLFW")
+-    endif()
+-
+-    find_package(Vulkan REQUIRED)
+-
+-    target_compile_definitions(RetroEngine PRIVATE VULKAN_USE_GLFW=1)
+-    target_link_libraries(RetroEngine
+-        glfw
+-        Vulkan::Vulkan
+-    )
+-elseif(RETRO_SUBSYSTEM STREQUAL "SDL2")
+-    find_package(SDL2 CONFIG REQUIRED) # i ain't setting this up all the way
+-    target_link_libraries(RetroEngine 
+         $<TARGET_NAME_IF_EXISTS:SDL2::SDL2main>
+         $<IF:$<TARGET_EXISTS:SDL2::SDL2>,SDL2::SDL2,SDL2::SDL2-static>
+     )
++elseif(RETRO_SUBSYSTEM STREQUAL "DX9")
++    target_link_libraries(RetroEngine d3d9 d3dcompiler XInput)
+ else()
+-    message(FATAL_ERROR "RETRO_SUBSYSTEM must be one of DX9, DX11, OGL, VK, or SDL2")
+-endif()
+-
+-if(USE_MINIAUDIO)
+-    if(RETRO_SUBSYSTEM STREQUAL "DX9" OR RETRO_SUBSYSTEM STREQUAL "DX11")
+-        message(FATAL_ERROR "portaudio not supported for DX9 and DX11.")
+-    endif()
+-    target_compile_definitions(RetroEngine PRIVATE RETRO_AUDIODEVICE_MINI=1)
++    message(FATAL_ERROR "Configure with -DRETRO_SUBSYSTEM=SDL2")
+ endif()
+ 
+ target_compile_definitions(RetroEngine PRIVATE _CRT_SECURE_NO_WARNINGS)
+-target_link_libraries(RetroEngine
+-    winmm
+-    comctl32
+-)
++target_link_libraries(RetroEngine winmm comctl32)
+ 
+-if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" OR CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
++if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+     target_compile_options(RetroEngine PRIVATE -Wno-microsoft-cast -Wno-microsoft-exception-spec)
+ endif()
+-    
+-target_sources(RetroEngine PRIVATE ${RETRO_NAME}/${RETRO_NAME}.rc)
+\ No newline at end of file
++
++target_sources(RetroEngine PRIVATE
++    RSDKv5/RSDK/Core/Mania480.cpp
++    ${RETRO_NAME}/${RETRO_NAME}.rc
++)
+\ No newline at end of file
